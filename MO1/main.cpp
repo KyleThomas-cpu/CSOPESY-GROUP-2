@@ -10,6 +10,8 @@
 #include <sstream>
 #include <string>
 #include <map>
+#include <vector>
+#include <algorithm>
 #include "scheduler.h"
 #include "config.h"
 #include "process.h"
@@ -93,6 +95,15 @@ void processScreen(Scheduler& s, const string& name){
         }
     }
 }
+static bool validMemSize(const string& tok, uint32_t& out) {
+    if (tok.empty() || !all_of(tok.begin(), tok.end(),
+        [](unsigned char c){ return isdigit(c); })) return false;
+    unsigned long long v;
+    try { v = stoull(tok); } catch (...) { return false; }
+    if (v < 64 || v > 65536 || (v & (v - 1))) return false;   // 2^6..2^16, power of 2
+    out = static_cast<uint32_t>(v);
+    return true;
+}
 
 int main() {
 #ifdef _WIN32
@@ -138,31 +149,70 @@ int main() {
         if (cmd == "initialize") {
             cout << "Already initialized.\n";
         } else if (cmd == "screen") {
-            string flag, name;
+            string flag, name, sizeTok;
             iss >> flag >> name;
+            uint32_t size = 0;
+        
+    if (flag == "-s") {
+        iss >> sizeTok;
+        if (name.empty() || sizeTok.empty()) {
+            cout << "Usage: screen -s <name> <memory_size>\n";
+        } else if (!validMemSize(sizeTok, size)) {
+            cout << "invalid memory allocation\n";
+        } else if (!s.createProcess(name, size)) {
+            cout << "Process " << name << " already exists.\n";
+        } else {
+            processScreen(s, name);
+            clearScreen();
+            start();
+        }
+    } else if (flag == "-c") {
+        iss >> sizeTok;
+        string rest;
+        getline(iss, rest);
+        size_t a = rest.find('"'), b = rest.rfind('"');
 
-            if (flag == "-s" && !name.empty()) {
-                if (!s.createProcess(name)) {
-                    cout << "Process " << name << " already exists.\n";
-                    continue;
-                }
+        if (name.empty() || sizeTok.empty() || a == string::npos || a == b) {
+            cout << "Usage: screen -c <name> <memory_size> \"<instructions>\"\n";
+        } else if (!validMemSize(sizeTok, size)) {
+            cout << "invalid memory allocation\n";
+        } else {
+            vector<Instruction> prog;
+            string body = rest.substr(a + 1, b - a - 1);
+            if (!parseInstructions(body, prog) || prog.empty() || prog.size() > 50) {
+                cout << "invalid command\n";
+            } else if (!s.createProcess(name, size, std::move(prog))) {
+                cout << "Process " << name << " already exists.\n";
+            } else {
                 processScreen(s, name);
                 clearScreen();
                 start();
-            } else if (flag == "-r" && !name.empty()) {
-                Process p;
-                if (!s.snapshot(name, p) || p.isFinished()) {
-                    cout << "Process " << name << " not found.\n";
-                } else {
-                    processScreen(s, name);
-                    clearScreen();
-                    start();
-                }
-            } else if (flag == "-ls") {
-                cout << s.report();
-            } else {
-                cout << "Usage: screen -s <name> | screen -r <name> | screen -ls\n";
             }
+        }
+
+    } else if (flag == "-r") {
+        Process p;
+        if (name.empty()) {
+            cout << "Usage: screen -r <name>\n";
+        } else if (!s.snapshot(name, p)) {
+            cout << "Process " << name << " not found.\n";
+        } else if (p.violated) {                      // must come before isFinished()
+            cout << "Process " << name << " shut down due to memory access violation "
+                 << "error that occurred at " << p.violationTime << ". 0x"
+                 << hex << p.violatedAdd << dec << " invalid.\n";
+        } else if (p.isFinished()) {
+            cout << "Process " << name << " not found.\n";
+        } else {
+            processScreen(s, name);
+            clearScreen();
+            start();
+        }
+
+    } else if (flag == "-ls") {
+        cout << s.report();
+    } else {
+        cout << "Usage: screen -s <n> <size> | screen -c <n> <size> \"<ins>\" | screen -r <n> | screen -ls\n";
+    }
         } else if (cmd == "scheduler-start") {
             if (s.isGenerating()) cout << "Scheduler is already generating processes.\n";
             else { s.startGenerating(); cout << "Scheduler started: generating dummy processes.\n"; }
@@ -179,6 +229,10 @@ int main() {
                 cout << "Report generated at "
                      << std::filesystem::absolute("csopesy-log.txt").string() << "!\n";
             }
+        } else if (cmd == "process-smi") {
+            cout << s.processSmi();
+        } else if (cmd == "vmstat") {
+            cout << s.vmstat();
         } else if (cmd == "clear") {
             clearScreen();
             start();

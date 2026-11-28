@@ -1,0 +1,3 @@
+C:/Users/potat/CSOPESY-GROUP-2/MO1/cmake-build-debug/CMakeFiles/csopesy_mo1.dir
+C:/Users/potat/CSOPESY-GROUP-2/MO1/cmake-build-debug/CMakeFiles/edit_cache.dir
+C:/Users/potat/CSOPESY-GROUP-2/MO1/cmake-build-debug/CMakeFiles/rebuild_cache.dir
