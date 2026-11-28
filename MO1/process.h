@@ -70,6 +70,6 @@ Process generateProcess(int id, const std::string& name, uint32_t memSize, const
 Process buildProcess(int id, const std::string& name, uint32_t memSize, std::vector<Instruction> prog, const Config& config);
 
 bool parseInstructions(const std::string& text, std::vector<Instruction>&  out);
-bool exeNext(Process& p, int coreId);
+bool exeNext(Process& p, int coreId, MemoryManager& mem);
 
 bool tickSleep(Process& p);

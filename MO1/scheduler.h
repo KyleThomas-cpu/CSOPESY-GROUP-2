@@ -9,6 +9,7 @@
 #include <vector>
 #include "config.h"
 #include "process.h"
+#include "memory.h"
 
 class Scheduler {
 public:
@@ -24,10 +25,14 @@ public:
     void stopGenerating();           
     bool isGenerating() const { return generating_; }
 
-    bool createProcess(const std::string& name);                    
+    bool createProcess(const std::string& name, uint32_t memSize);
+    bool createProcess(const std::string& name, uint32_t memSize,
+                       std::vector<Instruction> prog);
     bool snapshot(const std::string& name, Process& out) const;     
     std::string report() const;                                     
     uint64_t cycles() const;
+    std::string processSmi() const;
+    std::string vmstat() const;
 
 private:
     struct Core {
@@ -37,7 +42,7 @@ private:
 
     void run();
     void tick();
-    void createLocked(const std::string& name);
+    void createLocked(const std::string& name, uint32_t memSize);
     std::string nextAutoName();
 
     mutable std::mutex mtx_;
@@ -55,4 +60,7 @@ private:
     int autoCounter_ = 1;
     uint64_t cycles_ = 0;
     uint64_t sinceLastGen_ = 0;
+    uint64_t activeTicks_ = 0;
+    uint64_t idleTicks_ = 0;
+    MemoryManager mem_;
 };

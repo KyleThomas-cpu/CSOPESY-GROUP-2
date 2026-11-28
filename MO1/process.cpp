@@ -69,7 +69,7 @@ static Operand randomOperand() {
 static Instruction randomInstruction(uint32_t memSize) {
     Instruction i;
     bool canUseMem = memSize >= 68;
-    int r = static_cast<int>(randomInt(0, 9));
+    int r = static_cast<int>(randomInt(0, 11));
     if (r <= 2) {
         i.type = InstructionTypes::PRINT;      
     } else if (r <= 4) {
@@ -175,6 +175,10 @@ static bool parseNum(const std::string& tok, uint32_t& out){
     }catch(...) {return false;}
 }
 
+static uint16_t clamp16(int32_t v) {
+    return static_cast<uint16_t>(std::max<int32_t>(0, std::min<int32_t>(65535, v)));
+}
+
 static bool parseOperand(const std::string& token, Operand& op){
     if(token.empty()) return false;
 
@@ -193,7 +197,7 @@ static bool parseOperand(const std::string& token, Operand& op){
 // for PRINT("text" + var)  |  PRINT("text")  |  PRINT(var)
 static bool parsePrint(const std::string& s, Instruction& in){
     size_t open = s.find('('), close = s.rfind(')');
-    if(open == std::string::npos || close == std::string::npos || close > open) return false;
+    if(open == std::string::npos || close == std::string::npos || close < open) return false;
     std::string inner = trim(s.substr(open + 1, close - open - 1));
     in.type = InstructionTypes::PRINT;
     if(!inner.empty() && inner[0] == '"'){
@@ -201,7 +205,7 @@ static bool parsePrint(const std::string& s, Instruction& in){
         if(q2 == std::string::npos) return false;
         in.printText = inner.substr(1, q2 -1);
         std::string rest = trim(inner.substr(q2 + 1));
-        if(rest.empty()) return false;
+        if(rest.empty()) return true;            // PRINT("text")
         if(rest[0] != '+') return false;
         in.printValue = trim(rest.substr(1));
         return !in.printValue.empty();
@@ -281,15 +285,9 @@ bool parseInstructions(const std::string& text, std::vector<Instruction>& out) {
     return flush();
 }
 
-static uint16_t resolve(Process& p, const Operand& op) {
-    if (!op.isVariable) return op.val;
-    return p.variables[op.name];            
-}
-static uint16_t clamp16(int32_t v) {
-    return static_cast<uint16_t>(std::max<int32_t>(0, std::min<int32_t>(65535, v)));
-}
-
-static const Instruction* nextSimple(Process& p) {
+// Looks at the next simple instruction WITHOUT consuming it, so a page fault can retry it.
+// FOR headers and finished loop frames are consumed here (they are not instructions).
+static const Instruction* peekSimple(Process& p) {
     if (!p.started) {
         p.stack.push_back(Frame{p.program.get(), 0, 1});
         p.started = true;
@@ -302,8 +300,8 @@ static const Instruction* nextSimple(Process& p) {
             continue;
         }
         const Instruction& in = (*f.body)[f.idx];
-        ++f.idx;                                          
         if (in.type == InstructionTypes::FOR) {
+            ++f.idx;
             if (in.repeats > 0 && !in.body.empty())
                 p.stack.push_back(Frame{&in.body, 0, in.repeats});
             continue;
@@ -311,6 +309,11 @@ static const Instruction* nextSimple(Process& p) {
         return &in;
     }
     return nullptr;
+}
+
+// Consumes the instruction returned by peekSimple (call only after it executed).
+static void advance(Process& p) {
+    if (!p.stack.empty()) ++p.stack.back().idx;
 }
 
 static bool varAddr(Process& p, const std::string& n, bool create, uint32_t& addr){
@@ -345,9 +348,10 @@ static void violate(Process& p, MemoryManager& m, uint32_t addr){
 
 bool exeNext(Process& p, int coreId, MemoryManager& mem) {
     if (p.isFinished()) return false;
-    const Instruction* in = nextSimple(p);
+    const Instruction* in = peekSimple(p);
     if (!in) { p.pState = ProcessStates::FINISHED; return false; }
 
+    // Page 0 holds the symbol table, so every instruction needs it resident.
     std::vector<uint32_t> pages{0};
     if(in->type == InstructionTypes::READ || in->type == InstructionTypes::WRITE){
         if(in->address < 64 || uint64_t(in->address) + 2 > p.memSize) {
@@ -355,45 +359,54 @@ bool exeNext(Process& p, int coreId, MemoryManager& mem) {
             return false;
         }
         uint32_t frameSize = mem.frameSize();
-        pages.push_back(in->address / frameSize);
-        if((in->address + 1) / frameSize != in->address / frameSize) pages.push_back((in->address + 1) / frameSize);
+        uint32_t first = in->address / frameSize;
+        uint32_t last = (in->address + 1) / frameSize;
+        if(first != 0) pages.push_back(first);
+        if(last != first && last != 0) pages.push_back(last);
     }
 
-    //Page fault handling
+    // Page fault handling: if it fails, nothing was consumed, so the instruction is retried.
     if(!mem.ensureFrames(p,pages)) return false;
 
     switch (in->type) {
         case InstructionTypes::PRINT: {
-            std::string msg = in->printValue.empty()
-                ? "Hello world from " + p.name + "!"
-                : "Value from: " + std::to_string(p.variables[in->printValue]);
+            std::string msg = in->printText;
+            if(!in->printValue.empty()){
+                Operand v; v.isVariable = true; v.name = in->printValue;
+                msg += std::to_string(getVariable(p, mem, v));
+            }else if(msg.empty()){
+                msg = "Hello world from " + p.name + "!";
+            }
             p.logs.push_back("(" + currentTimestamp() + ") Core:" + std::to_string(coreId) +
                              " \"" + msg + "\"");
             break;
         }
         case InstructionTypes::DECLARE:
-            p.variables[in->var1] = in->x.val;
+            setVariable(p, mem, in->var1, in->x.val);
             break;
         case InstructionTypes::ADD:
-            p.variables[in->var1] = clamp16(int32_t(resolve(p, in->x)) + int32_t(resolve(p, in->y)));
+            setVariable(p, mem, in->var1,
+                clamp16(int32_t(getVariable(p, mem, in->x)) + int32_t(getVariable(p, mem, in->y))));
             break;
         case InstructionTypes::SUBTRACT:
-            p.variables[in->var1] = clamp16(int32_t(resolve(p, in->x)) - int32_t(resolve(p, in->y)));
+            setVariable(p, mem, in->var1,
+                clamp16(int32_t(getVariable(p, mem, in->x)) - int32_t(getVariable(p, mem, in->y))));
             break;
         case InstructionTypes::SLEEP:
             p.sleepRemaining = in->ticks;
-            p.pState = ProcessStates::SLEEPING;      
+            p.pState = ProcessStates::SLEEPING;
             break;
         case InstructionTypes::FOR:
-            break;                      
+            break;
         case InstructionTypes::READ:
             setVariable(p, mem, in->var1, mem.read16(p,in->address));
             break;
         case InstructionTypes::WRITE:
-            mem.write16(p,in->address,getVariable(p,mem,in->x)); 
-            break;          
+            mem.write16(p,in->address,getVariable(p,mem,in->x));
+            break;
     }
 
+    advance(p);
     ++p.executed;
     if (p.executed >= p.totalInstructions && p.pState != ProcessStates::SLEEPING)
         p.pState = ProcessStates::FINISHED;

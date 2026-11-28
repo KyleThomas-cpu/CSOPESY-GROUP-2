@@ -50,7 +50,7 @@ bool loadConfig(const std::string& path, Config& config, std::string& error) {
         };
 
         auto mem = [&](uint32_t& dst){
-            if(!parseInt(value,n) || isPow2(n) || n < 64 || n > 65536){
+            if(!parseInt(value,n) || !isPow2(n) || n < 64 || n > 65536){
                 error = "'" + key + "' must be a power of 2 in [64,65536]";
                 return false;
             }

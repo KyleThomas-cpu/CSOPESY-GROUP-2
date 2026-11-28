@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <iomanip>
+#include <sstream>
 
 static constexpr int TICK_MS = 10;       
 static constexpr int GEN_TICKS_PER_FREQ = 10;  
@@ -18,6 +20,9 @@ void Scheduler::init(const Config& cfg) {
         cores_.assign(cfg.numOfCpu, Core{});
         cycles_ = 0;
         sinceLastGen_ = 0;
+        activeTicks_ = 0;
+        idleTicks_ = 0;
+        mem_.init(cfg.maxOverallMemory, cfg.memPerFrame);
     }
     running_ = true;
     thread_ = std::thread(&Scheduler::run, this);
@@ -48,15 +53,25 @@ uint64_t Scheduler::cycles() const {
     return cycles_;
 }
 
-void Scheduler::createLocked(const std::string& name) {
-    auto res = processes_.emplace(name, generateProcess(nextId_++, name, cfg_));
-    ready_.push_back(&res.first->second);       
+void Scheduler::createLocked(const std::string& name, uint32_t memSize) {
+    auto res = processes_.emplace(name, generateProcess(nextId_++, name, memSize, cfg_));
+    ready_.push_back(&res.first->second);
 }
 
-bool Scheduler::createProcess(const std::string& name) {
+bool Scheduler::createProcess(const std::string& name, uint32_t memSize) {
     std::lock_guard<std::mutex> lk(mtx_);
     if (processes_.count(name)) return false;
-    createLocked(name);
+    createLocked(name, memSize);
+    return true;
+}
+
+bool Scheduler::createProcess(const std::string& name, uint32_t memSize,
+                              std::vector<Instruction> prog) {
+    std::lock_guard<std::mutex> lk(mtx_);
+    if (processes_.count(name)) return false;
+    auto res = processes_.emplace(
+        name, buildProcess(nextId_++, name, memSize, std::move(prog), cfg_));
+    ready_.push_back(&res.first->second);
     return true;
 }
 
@@ -88,6 +103,52 @@ std::string Scheduler::report() const {
     return buildReport(procs, static_cast<int>(cores_.size()), used);
 }
 
+std::string Scheduler::processSmi() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    int busy = 0;
+    for (const auto& c : cores_) if (c.proc) ++busy;
+    int cpuUtil = cores_.empty() ? 0 : busy * 100 / static_cast<int>(cores_.size());
+    uint64_t total = mem_.totalBytes(), used = mem_.usedBytes();
+    int memUtil = total ? static_cast<int>(used * 100 / total) : 0;
+
+    std::ostringstream o;
+    o << "----------------------------------------------\n"
+      << "| PROCESS-SMI V01.00 Driver Version: 01.00   |\n"
+      << "----------------------------------------------\n"
+      << "CPU-Util: " << cpuUtil << "%\n"
+      << "Memory Usage: " << used << "B / " << total << "B\n"
+      << "Memory Util: " << memUtil << "%\n\n"
+      << "==============================================\n"
+      << "Running processes and memory usage:\n"
+      << "----------------------------------------------\n";
+    for (const auto& kv : processes_) {
+        const Process& p = kv.second;
+        if (p.isFinished()) continue;
+        uint64_t r = mem_.residentBytes(p);
+        if (r > 0) o << std::left << std::setw(12) << p.name << r << "B\n";
+    }
+    o << "----------------------------------------------\n";
+    return o.str();
+}
+
+std::string Scheduler::vmstat() const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    uint64_t total = mem_.totalBytes(), used = mem_.usedBytes();
+    std::ostringstream o;
+    auto row = [&](uint64_t v, const char* label) {
+        o << std::right << std::setw(12) << v << " " << label << "\n";
+    };
+    row(total, "bytes total memory");
+    row(used, "bytes used memory");
+    row(total - used, "bytes free memory");
+    row(idleTicks_, "idle cpu ticks");
+    row(activeTicks_, "active cpu ticks");
+    row(idleTicks_ + activeTicks_, "total cpu ticks");
+    row(mem_.pagedIn(), "pages paged in");
+    row(mem_.pagedOut(), "pages paged out");
+    return o.str();
+}
+
 void Scheduler::tick() {
     std::lock_guard<std::mutex> lk(mtx_);
     ++cycles_;
@@ -97,14 +158,15 @@ void Scheduler::tick() {
         Process* p = sleeping_[i];
         if (tickSleep(*p)) {
             sleeping_.erase(sleeping_.begin() + static_cast<std::ptrdiff_t>(i));
-            if (!p->isFinished()) ready_.push_back(p);
+            if (p->isFinished()) mem_.release(*p);
+            else ready_.push_back(p);
         } else ++i;
     }
 
     if (generating_) {
         if (++sinceLastGen_ >= static_cast<uint64_t>(cfg_.batchProcessFreq) * GEN_TICKS_PER_FREQ) {
             sinceLastGen_ = 0;
-            createLocked(nextAutoName());
+            createLocked(nextAutoName(), randomMemorySize(cfg_));
         }
     }
     auto dispatch = [&]() {
@@ -122,18 +184,20 @@ void Scheduler::tick() {
 
     for (size_t i = 0; i < cores_.size(); ++i) {
         Core& c = cores_[i];
-        if (!c.proc) continue;
+        if (!c.proc) { ++idleTicks_; continue; }
+        ++activeTicks_;
         Process& p = *c.proc;
 
         if (p.waitRemaining > 0) {
             --p.waitRemaining;                       
         } else {
-            exeNext(p, static_cast<int>(i));
+            exeNext(p, static_cast<int>(i), mem_);
             p.waitRemaining = cfg_.delayPerExec;
         }
         ++c.ran;
 
         if (p.isFinished()) {
+            mem_.release(p);
             p.core = -1;
             c.proc = nullptr;
         } else if (p.pState == ProcessStates::SLEEPING) {  
