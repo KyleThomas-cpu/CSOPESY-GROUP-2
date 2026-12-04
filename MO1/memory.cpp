@@ -47,18 +47,25 @@ void MemoryManager::load(Process& p, uint32_t pg, int f){
 int MemoryManager::evict(const Process& p, const std::vector<uint32_t>& pinned){
     for(auto it = fifo_.begin(); it != fifo_.end(); ++it){
         PhysicalFrame& f = frames_[*it];
-        bool keep = f.owner == &p && std::find(pinned.begin(),pinned.end(),f.page) != pinned.end();
+
+        bool keep = f.owner == &p &&
+            std::find(pinned.begin(), pinned.end(), f.page) != pinned.end();
+
         if (keep) continue;
 
         int idx = *it;
         fifo_.erase(it);
+
         store_[{f.owner->uniqueId, f.page}] = f.data;
         f.owner->pageTable[f.page] = -1;
         f.owner = nullptr;
+
         ++pagedOut_;
         writeBackingFile();
+
         return idx;
     }
+
     return -1;
 }
 
@@ -97,14 +104,26 @@ void MemoryManager::write16(Process& p, uint32_t addr, uint16_t v){
 // called when a process finishes or is killed
 // frees all frames, removes them from fifo_, deletes any remaining pages in store_
 void MemoryManager::release(Process& p){
-    for(size_t pg=0; pg < p.pageTable.size(); ++pg){
+    for(size_t pg = 0; pg < p.pageTable.size(); ++pg){
         int f = p.pageTable[pg];
+
         if(f < 0) continue;
+
         frames_[f].owner = nullptr;
-        fifo_.erase(std::remove(fifo_.begin(), fifo_.end(), f), fifo_.end());
+
+        fifo_.erase(
+            std::remove(fifo_.begin(), fifo_.end(), f),
+            fifo_.end()
+        );
+
         p.pageTable[pg] = -1;
     }
-    store_.erase(store_.lower_bound({p.uniqueId, 0}), store_.upper_bound({p.uniqueId, UINT32_MAX}));
+
+    store_.erase(
+        store_.lower_bound({p.uniqueId, 0}),
+        store_.upper_bound({p.uniqueId, UINT32_MAX})
+    );
+
     writeBackingFile();
 }
 
@@ -124,10 +143,18 @@ uint64_t MemoryManager::residentBytes(const Process& p) const {
 // Rewrites csopesy-backing-store.txt with one line per currently evicted page, in hex.
 void MemoryManager::writeBackingFile() const {
     std::ofstream out("csopesy-backing-store.txt");
+
     for (const auto& kv : store_) {
-        out << "pid " << kv.first.first << " page " << kv.first.second << ":";
-        for (uint8_t b : kv.second)
-            out << ' ' << std::hex << std::setw(2) << std::setfill('0') << int(b);
+        out << "pid " << kv.first.first
+            << " page " << kv.first.second << ":";
+
+        for (uint8_t b : kv.second) {
+            out << ' ' << std::hex
+                << std::setw(2)
+                << std::setfill('0')
+                << static_cast<int>(b);
+        }
+
         out << std::dec << '\n';
     }
 }
