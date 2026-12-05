@@ -213,7 +213,7 @@ int main() {
     } else {
         cout << "Usage: screen -s <n> <size> | screen -c <n> <size> \"<ins>\" | screen -r <n> | screen -ls\n";
     }
-        } else if (cmd == "scheduler-start") {
+        } else if (cmd == "scheduler-start" || cmd == "scheduler-test") {
             if (s.isGenerating()) cout << "Scheduler is already generating processes.\n";
             else { s.startGenerating(); cout << "Scheduler started: generating dummy processes.\n"; }
         } else if (cmd == "scheduler-stop") {
